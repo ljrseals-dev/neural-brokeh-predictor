@@ -7,7 +7,7 @@
 namespace nbp {
 namespace {
 struct Layer { int in, out, dil, off; };
-constexpr int kIn = 6, kH = 12;
+constexpr int kIn = 6, kH = 24;
 constexpr std::array<Layer, 4> kL{{
     {kIn, kH, 1, 0},
     {kH, kH, 2, (kIn * 9 + 1) * kH},

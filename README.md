@@ -10,8 +10,19 @@ highlight bloom). It is a post-process, not a change to the diffusion model.
     ./build/nbp render in.png out.png --weights weights.bin
     ./build/nbp render in.png out.png --depth depth.pgm      # recommended for real images
 
+## Train on your own data
+Put `NAME.png` (8-bit) next to `NAME.mask.pgm` of the same size.
+Mask values: 0 = foreground, 128 = subject, 255 = background.
+
+    ./build/nbp synth example_data 40          # shows the format
+    ./build/nbp train real.bin 6000 --data my_data --resume weights.bin
+
+Every 5th pair (sorted by name) is held out. The best checkpoint by mean IoU is saved.
+Keep near-duplicate frames out of that split, or the score will look too good.
+Depth maps are not used in training; pass them to `render --depth`.
+
 ## Limits
-- The bundled network is tiny and trained only on synthetic shapes. Expect poor masks on
+- The bundled network is small and trained only on synthetic shapes. Expect poor masks on
   photographs. Use `--depth` with a monocular depth model (white = near) for real work.
 - `--track state.txt` forecasts subject position and focus for the NEXT frame of a sequence.
   It is an alpha-beta filter, not a neural video predictor. Delete the file for a new shot.
@@ -20,4 +31,4 @@ highlight bloom). It is a post-process, not a change to the diffusion model.
 - Input: 8-bit PNG (non-interlaced), PPM or PGM.
 
 ## Next step
-Train on real image/mask/depth triples with a larger network.
+Collect real image/mask pairs, especially with hair and hands, and train on them.

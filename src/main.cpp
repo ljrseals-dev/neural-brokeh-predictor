@@ -1,4 +1,5 @@
 #include "nbp/nbp.hpp"
+#include "data.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -42,7 +43,8 @@ static void scene(std::mt19937& rng, int n, Image& img, std::vector<int>& lab) {
 }
 
 static int usage() {
-    say("nbp train  <weights.bin> [steps]\n"
+    say("nbp train  <weights.bin> [steps] [--data dir] [--resume w.bin]\n"
+        "nbp synth  <dir> [count]\n"
         "nbp render <in> <out.png> [--weights w.bin | --depth d.pgm] [--fnum 1.4] [--focal 85]\n"
         "           [--highlight 2] [--maxr 24] [--track state.txt]");
     return 2;
@@ -51,31 +53,77 @@ static int usage() {
 int main(int argc, char** argv) try {
     if (argc < 3) return usage();
     std::string cmd = argv[1];
+    if (cmd == "synth") {                          // example dataset in the expected format
+        std::string dir = argv[2];
+        std::filesystem::create_directories(dir);
+        std::mt19937 rng(5);
+        int count = argc > 3 ? std::stoi(argv[3]) : 20;
+        for (int i = 0; i < count; ++i) {
+            Image im; std::vector<int> lab;
+            scene(rng, 96, im, lab);
+            auto stem = std::format("{}/{:05}", dir, i);
+            if (auto r = save_png(stem + ".png", im); !r) { say(r.error()); return 1; }
+            std::ofstream m(stem + ".mask.pgm", std::ios::binary);
+            m << "P5\n96 96\n255\n";
+            for (int v : lab) m.put(char(v == 0 ? 0 : v == 1 ? 128 : 255));
+        }
+        return 0;
+    }
     if (cmd == "train") {
+        std::map<std::string, std::string> o;
+        int first = argc > 3 && argv[3][0] != '-' ? 4 : 3;
+        if ((argc - first) % 2) return usage();
+        for (int i = first; i + 1 < argc; i += 2) o[argv[i]] = argv[i + 1];
+        int steps = first == 4 ? std::stoi(argv[3]) : 1500;
         LayerNet net;
+        if (o.contains("--resume"))
+            if (auto r = net.load(o["--resume"]); !r) { say(r.error()); return 1; }
+        std::vector<Sample> train, val;
+        if (o.contains("--data")) {
+            auto d = load_dataset(o["--data"]);
+            if (!d) { say(d.error()); return 1; }
+            for (std::size_t i = 0; i < d->size(); ++i)    // every 5th pair is held out
+                (i % 5 == 4 ? val : train).push_back(std::move((*d)[i]));
+        } else {
+            std::mt19937 held(999);
+            for (int i = 0; i < 100; ++i) { Sample s; scene(held, 48, s.img, s.lab); val.push_back(std::move(s)); }
+        }
+        auto score = [&] {
+            std::array<double, 3> inter{}, uni{};
+            for (const auto& s : val) {
+                Image p = net.predict(s.img);
+                for (int y = 0; y < p.h; ++y)
+                    for (int x = 0; x < p.w; ++x) {
+                        int best = 0, t = s.lab[std::size_t(y) * p.w + x];
+                        for (int k = 1; k < 3; ++k) if (p.at(x, y, k) > p.at(x, y, best)) best = k;
+                        if (best == t) { ++inter[t]; ++uni[t]; } else { ++uni[t]; ++uni[best]; }
+                    }
+            }
+            std::array<double, 3> r{};
+            for (int k = 0; k < 3; ++k) r[k] = uni[k] > 0 ? inter[k] / uni[k] : 1.0;
+            return r;
+        };
         std::mt19937 rng(1);
-        int steps = argc > 3 ? std::stoi(argv[3]) : 1500;
-        Image im; std::vector<int> lab;
         float avg = 0;
+        double best = -1;
         for (int i = 1; i <= steps; ++i) {
-            scene(rng, 48, im, lab);
-            avg += net.train_step(im, lab, .006f);
-            if (i % 250 == 0) { say(std::format("step {} loss {:.4f}", i, avg / 250)); avg = 0; }
-        }
-        std::mt19937 held(999);
-        long ok = 0, total = 0;
-        for (int i = 0; i < 100; ++i) {
-            scene(held, 48, im, lab);
-            Image p = net.predict(im);
-            for (int y = 0; y < 48; ++y)
-                for (int x = 0; x < 48; ++x, ++total) {
-                    int best = 0;
-                    for (int k = 1; k < 3; ++k) if (p.at(x, y, k) > p.at(x, y, best)) best = k;
-                    ok += best == lab[y * 48 + x];
+            Sample s;
+            if (train.empty()) scene(rng, 48, s.img, s.lab);
+            else s = crop48(train[rng() % train.size()], rng);
+            avg += net.train_step(s.img, s.lab, .004f);
+            if (i % 250 == 0 || i == steps) {
+                auto q = score();
+                double mean = (q[0] + q[1] + q[2]) / 3;
+                say(std::format("step {} loss {:.4f} held-out IoU fg {:.3f} subject {:.3f} bg {:.3f}",
+                                i, avg / ((i - 1) % 250 + 1), q[0], q[1], q[2]));
+                avg = 0;
+                if (mean > best) {                         // keep the best checkpoint
+                    best = mean;
+                    if (auto r = net.save(argv[2]); !r) { say(r.error()); return 1; }
                 }
+            }
         }
-        say(std::format("held-out synthetic pixel accuracy: {:.1f}%", 100.0 * ok / total));
-        if (auto r = net.save(argv[2]); !r) { say(r.error()); return 1; }
+        say(std::format("saved {} (mean IoU {:.3f})", argv[2], best));
         return 0;
     }
     if (cmd != "render" || argc < 4 || argc % 2 != 0) return usage();
